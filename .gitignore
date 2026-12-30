@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+.ipynb_checkpoints/
+.DS_Store
+data/raw/eia_noaa_hst/eia/
+data/raw/eia_noaa_hst/noaa/
+*.part
+
+# Archived project; excluded from normal discovery and Git tracking
+/draft/
+/draft_2/
+/draft_3/
+.runtime/
+.env
+*.egg-info/
