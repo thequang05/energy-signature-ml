@@ -1,0 +1,205 @@
+name: energy-signature-de
+
+x-airflow: &airflow
+  image: apache/airflow:3.4.1-python3.12
+  environment:
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__PARALLELISM: "2"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://api-server:8080/execution/
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: admin:admin
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/auth/passwords.json
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD:?Run ./scripts/start_pipeline.sh}@postgres/airflow
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?Run ./scripts/start_pipeline.sh}
+    AIRFLOW__API__SECRET_KEY: ${AIRFLOW_API_SECRET:?Run ./scripts/start_pipeline.sh}
+    AIRFLOW__API__WORKERS: "1"
+    AIRFLOW__DAG_PROCESSOR__PARSING_PROCESSES: "1"
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    LOAD_DATABASE_URL: postgresql://ingest:${LOAD_DB_PASSWORD:?Run ./scripts/start_pipeline.sh}@postgres/energy
+    PYTHONPATH: /opt/airflow/pipeline
+    # Optional. Slack-compatible or Discord webhook, set in .env.
+    ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+    PYTHONDONTWRITEBYTECODE: "1"
+  volumes:
+    - ./pipeline:/opt/airflow/pipeline:ro
+    - ./dags:/opt/airflow/dags:ro
+    - airflow-logs:/opt/airflow/logs
+    - airflow-auth:/opt/airflow/auth
+  depends_on:
+    airflow-init:
+      condition: service_completed_successfully
+  restart: unless-stopped
+
+services:
+  trainer:
+    image: energy-signature-de-trainer:local
+    build: ./pipeline/trainer
+    user: "50000:0"
+    environment:
+      LOAD_DATABASE_URL: postgresql://ingest:${LOAD_DB_PASSWORD:?Run ./scripts/start_pipeline.sh}@postgres/energy
+      HOME: /tmp
+      OMP_NUM_THREADS: "1"
+      TF_NUM_INTRAOP_THREADS: "2"
+      TF_NUM_INTEROP_THREADS: "1"
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_HTTP_REQUEST_TIMEOUT: "30"
+      MLFLOW_HTTP_REQUEST_MAX_RETRIES: "2"
+      MLFLOW_DISABLE_TELEMETRY: "true"
+      GIT_PYTHON_REFRESH: quiet
+      LOGNAME: trainer
+    volumes:
+      - ./pipeline/trainer:/app:ro
+      - ./data/curated/gloelecload_de/history_15min.csv:/data/history.csv:ro
+      - ./data/curated/gloelecload_de/split.json:/data/split.json:ro
+      - ./output/gloelecload/08_reproducible/models:/initial:ro
+      - ./output/gloelecload/biweekly:/results
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8092/health',timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  mlflow-init:
+    image: postgres:16-alpine
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Run ./scripts/start_pipeline.sh}
+      MLFLOW_DB_PASSWORD: ${MLFLOW_DB_PASSWORD:?Run ./scripts/start_pipeline.sh}
+    entrypoint: ["psql", "-h", "postgres", "-U", "postgres", "-v", "ON_ERROR_STOP=1", "-f", "/init.sql"]
+    volumes:
+      - ./pipeline/tracking_server/init.sql:/init.sql:ro
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Trainer does not depend on this service, so forecasts continue without it.
+  mlflow:
+    image: energy-signature-de-mlflow:local
+    build: ./pipeline/tracking_server
+    environment:
+      MLFLOW_BACKEND_STORE_URI: postgresql+psycopg2://mlflow:${MLFLOW_DB_PASSWORD:?Run ./scripts/start_pipeline.sh}@postgres/mlflow
+      MLFLOW_DISABLE_TELEMETRY: "true"
+      MLFLOW_SERVER_ENABLE_JOB_EXECUTION: "false"
+    ports:
+      - "127.0.0.1:${MLFLOW_PORT:-5001}:5000"
+    volumes:
+      - mlflow-artifacts:/mlartifacts
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:5000/health',timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 60s
+      retries: 10
+    depends_on:
+      mlflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  dashboard:
+    image: energy-signature-de-dashboard:local
+    build: ./pipeline/dashboard
+    environment:
+      LOAD_DATABASE_URL: postgresql://ingest:${LOAD_DB_PASSWORD:?Run ./scripts/start_pipeline.sh}@postgres/energy
+    ports:
+      - "127.0.0.1:${DASHBOARD_PORT:-8000}:8000"
+    volumes:
+      - ./pipeline/dashboard:/app:ro
+      - ./data/curated/gloelecload_de/split.json:/data/split.json:ro
+      - ./.runtime/replay_start:/replay_start:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health',timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  replay-api:
+    image: apache/airflow:3.4.1-python3.12
+    entrypoint: ["python", "-B", "/app/replay_api.py"]
+    ports:
+      - "127.0.0.1:8091:8091"
+    volumes:
+      - ./pipeline/replay_api.py:/app/replay_api.py:ro
+      - ./data/curated/gloelecload_de:/data:ro
+      - ./.runtime/replay_start:/replay_start:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8091/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run ./scripts/start_pipeline.sh}
+      AIRFLOW_DB_PASSWORD: ${AIRFLOW_DB_PASSWORD:?Run ./scripts/start_pipeline.sh}
+      LOAD_DB_PASSWORD: ${LOAD_DB_PASSWORD:?Run ./scripts/start_pipeline.sh}
+    ports:
+      - "127.0.0.1:${LOAD_DB_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./pipeline/init_databases.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+    restart: unless-stopped
+
+  auth-init:
+    image: postgres:16-alpine
+    entrypoint: ["chown", "50000:0", "/auth"]
+    volumes:
+      - airflow-auth:/auth
+
+  airflow-init:
+    <<: *airflow
+    command: ["bash", "-ec", "airflow db migrate"]
+    restart: "no"
+    depends_on:
+      auth-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+
+  api-server:
+    <<: *airflow
+    command: api-server
+    ports:
+      - "127.0.0.1:${AIRFLOW_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/api/v2/version"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  dag-processor:
+    <<: *airflow
+    command: dag-processor
+
+  scheduler:
+    <<: *airflow
+    command: scheduler
+    depends_on:
+      api-server:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8974/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  postgres-data:
+  mlflow-artifacts:
+  airflow-logs:
+  airflow-auth:

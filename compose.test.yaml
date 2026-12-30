@@ -1,0 +1,51 @@
+# Throwaway test stack with its own database. Never touches the running pipeline. See scripts/run_tests.sh.
+name: energy-signature-test
+
+x-database: &database
+  LOAD_DATABASE_URL: postgresql://test:test@db/test
+  PYTHONDONTWRITEBYTECODE: "1"
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: test
+      POSTGRES_PASSWORD: test
+    tmpfs: /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "test"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  pipeline:
+    image: apache/airflow:3.4.1-python3.12
+    entrypoint: ["python", "-m", "unittest", "discover", "-v", "-s", "/repo/pipeline"]
+    working_dir: /tmp
+    environment:
+      <<: *database
+      PYTHONPATH: /repo/pipeline
+    volumes: [".:/repo:ro"]
+
+  trainer:
+    image: energy-signature-de-trainer:local
+    build: ./pipeline/trainer
+    command: ["python", "-m", "unittest", "discover", "-v"]
+    environment:
+      <<: *database
+      HOME: /tmp
+      LOGNAME: trainer
+      GIT_PYTHON_REFRESH: quiet
+      MLFLOW_DISABLE_TELEMETRY: "true"
+    volumes: ["./pipeline/trainer:/app:ro"]
+
+  dashboard:
+    image: energy-signature-de-dashboard:local
+    build: ./pipeline/dashboard
+    command: ["python", "-m", "unittest", "discover", "-v"]
+    environment:
+      <<: *database
+      FORECAST_SCHEMA: /schema.sql
+    volumes:
+      - ./pipeline/dashboard:/app:ro
+      - ./pipeline/trainer/forecast_schema.sql:/schema.sql:ro
